@@ -1,0 +1,22 @@
+# Python virtual environment
+.venv/
+
+# Python generated files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local environment files and secrets
+.env
+.env.*
+!.env.example
+
+# Editor and operating system files
+.DS_Store
+.idea/
+.vscode/
+
+# Test and coverage output (used in later stages)
+.pytest_cache/
+.coverage
+htmlcov/
