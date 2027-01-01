@@ -1,0 +1,203 @@
+name: Deploy to EC2
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fastapi-ec2-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    name: Check application
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install application dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run pytest when tests exist
+        shell: bash
+        run: |
+          set -euo pipefail
+          if find . \
+            -path './.git' -prune -o \
+            -path './.venv' -prune -o \
+            -type f \( -name 'test_*.py' -o -name '*_test.py' \) \
+            -print -quit | grep -q .; then
+            python -m pip install pytest
+            python -m pytest
+          else
+            echo "::notice title=Tests skipped::No pytest test files were found; no test coverage was added."
+          fi
+
+      - name: Build Docker image in CI
+        run: docker build --pull --tag fastapi-employee-api:${GITHUB_SHA} .
+
+  deploy:
+    name: Deploy to EC2 over SSH
+    needs: checks
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Validate deployment settings
+        shell: bash
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_PORT: ${{ secrets.EC2_PORT || '22' }}
+          EC2_DEPLOY_PATH: ${{ secrets.EC2_DEPLOY_PATH || '/home/ubuntu/fastapi-project' }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+
+          for name in EC2_HOST EC2_USER EC2_SSH_KEY EC2_KNOWN_HOSTS; do
+            if [[ -z "${!name}" ]]; then
+              echo "Missing GitHub Actions repository secret: ${name}"
+              exit 1
+            fi
+          done
+
+          [[ "$EC2_PORT" =~ ^[0-9]{1,5}$ ]] && (( EC2_PORT >= 1 && EC2_PORT <= 65535 )) || {
+            echo "EC2_PORT must be between 1 and 65535."
+            exit 1
+          }
+          [[ "$EC2_DEPLOY_PATH" =~ ^/[A-Za-z0-9_./-]+$ && "$EC2_DEPLOY_PATH" != *..* ]] || {
+            echo "EC2_DEPLOY_PATH must be a simple absolute path without spaces or '..'."
+            exit 1
+          }
+
+      - name: Set up verified SSH credentials
+        shell: bash
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$EC2_SSH_KEY" > "$RUNNER_TEMP/ec2-deploy-key"
+          printf '%s\n' "$EC2_KNOWN_HOSTS" > "$RUNNER_TEMP/ec2-known-hosts"
+          chmod 600 "$RUNNER_TEMP/ec2-deploy-key" "$RUNNER_TEMP/ec2-known-hosts"
+
+      - name: Transfer application files to EC2
+        shell: bash
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_PORT: ${{ secrets.EC2_PORT || '22' }}
+          EC2_DEPLOY_PATH: ${{ secrets.EC2_DEPLOY_PATH || '/home/ubuntu/fastapi-project' }}
+        run: |
+          set -euo pipefail
+
+          ssh_options=(
+            -i "$RUNNER_TEMP/ec2-deploy-key"
+            -p "$EC2_PORT"
+            -o BatchMode=yes
+            -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$RUNNER_TEMP/ec2-known-hosts"
+          )
+
+          tar \
+            --exclude='./.git' \
+            --exclude='./.github' \
+            --exclude='./.venv' \
+            --exclude='*/.venv' \
+            --exclude='./venv' \
+            --exclude='*/venv' \
+            --exclude='__pycache__' \
+            --exclude='*/__pycache__' \
+            --exclude='.pytest_cache' \
+            --exclude='*/.pytest_cache' \
+            --exclude='.mypy_cache' \
+            --exclude='*/.mypy_cache' \
+            --exclude='.ruff_cache' \
+            --exclude='*/.ruff_cache' \
+            --exclude='.cache' \
+            --exclude='*/.cache' \
+            --exclude='node_modules' \
+            --exclude='*/node_modules' \
+            --exclude='*.pyc' \
+            --exclude='*.pyo' \
+            --exclude='.coverage' \
+            --exclude='coverage.xml' \
+            --exclude='*.pem' \
+            --exclude='*.key' \
+            --exclude='./.env' \
+            --exclude='./.env.*' \
+            --exclude='*/.env' \
+            --exclude='*/.env.*' \
+            --exclude='./postgres_data' \
+            --exclude='./htmlcov' \
+            -czf - . |
+            ssh "${ssh_options[@]}" "$EC2_USER@$EC2_HOST" \
+              "mkdir -p '$EC2_DEPLOY_PATH' && tar -xzf - -C '$EC2_DEPLOY_PATH'"
+
+          echo "Transferred application files to EC2."
+
+      - name: Build and restart application on EC2
+        shell: bash
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_PORT: ${{ secrets.EC2_PORT || '22' }}
+          EC2_DEPLOY_PATH: ${{ secrets.EC2_DEPLOY_PATH || '/home/ubuntu/fastapi-project' }}
+        run: |
+          set -euo pipefail
+
+          ssh_options=(
+            -i "$RUNNER_TEMP/ec2-deploy-key"
+            -p "$EC2_PORT"
+            -o BatchMode=yes
+            -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$RUNNER_TEMP/ec2-known-hosts"
+          )
+
+          ssh "${ssh_options[@]}" "$EC2_USER@$EC2_HOST" bash -s -- "$EC2_DEPLOY_PATH" <<'REMOTE'
+          set -euo pipefail
+          deploy_path="$1"
+          cd "$deploy_path"
+
+          if ! docker compose up -d --build --remove-orphans; then
+            docker compose ps || true
+            docker compose logs --tail=100 || true
+            exit 1
+          fi
+
+          docker compose ps
+          for attempt in $(seq 1 12); do
+            if curl --fail --silent --show-error http://127.0.0.1:8000/health; then
+              echo "Health check passed."
+              exit 0
+            fi
+            sleep 5
+          done
+
+          echo "Health check failed after deployment. Recent container logs:"
+          docker compose ps || true
+          docker compose logs --tail=100 || true
+          exit 1
+          REMOTE

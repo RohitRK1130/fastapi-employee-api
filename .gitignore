@@ -10,6 +10,9 @@ __pycache__/
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+.ssh/
 
 # Editor and operating system files
 .DS_Store
