@@ -220,27 +220,22 @@ chmod 600 ~/.ssh/authorized_keys
 
 Do not copy the private key into the project.
 
-The workflow requires a verified host key. On EC2, get the SSH host key
-fingerprint through a trusted console or Systems Manager session:
+The workflow verifies the EC2 host key against a fingerprint before connecting.
+On EC2, get the SSH host key fingerprint through a trusted console or Systems
+Manager session:
 
 ```sh
 sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 ```
 
-On your Mac, collect the matching known-hosts line and compare its fingerprint
-with the EC2 value before saving the line in GitHub:
+The command prints a fingerprint beginning with `SHA256:`. Save just that
+fingerprint in the GitHub secret `EC2_HOST_KEY_FINGERPRINT`. The workflow
+scans the exact `EC2_HOST` and `EC2_PORT` target, compares the returned key to
+this trusted fingerprint, and then uses that key with strict host checking.
+This avoids a hostname or port mismatch in a manually copied known-hosts line.
 
-```sh
-ssh-keyscan -t ed25519 -H -p YOUR_EC2_PORT YOUR_EC2_HOST > /tmp/fastapi-known-hosts
-ssh-keygen -lf /tmp/fastapi-known-hosts
-```
-
-Use port `22` for `YOUR_EC2_PORT` unless you deliberately configured a different
-SSH port. `YOUR_EC2_HOST` must be the same hostname or IP you store in
-`EC2_HOST`.
-
-The `ssh-keyscan` result must be verified against the fingerprint obtained from
-EC2; do not trust an unverified scan.
+Do not use a fingerprint obtained only from `ssh-keyscan`; retrieve it from
+EC2 through a trusted console or Systems Manager session.
 
 ### Security group and SSH access
 
@@ -276,13 +271,14 @@ add:
 | `EC2_HOST` | EC2 public IPv4 address or public DNS name |
 | `EC2_USER` | `ubuntu` |
 | `EC2_SSH_KEY` | Entire private key from `~/.ssh/fastapi_ec2_deploy` |
-| `EC2_KNOWN_HOSTS` | Verified known-hosts line from `/tmp/fastapi-known-hosts` |
+| `EC2_HOST_KEY_FINGERPRINT` | The `SHA256:...` fingerprint from EC2's `ssh-keygen` output |
 | `EC2_PORT` | Optional; defaults to `22` |
 | `EC2_DEPLOY_PATH` | Optional; defaults to `/home/ubuntu/fastapi-project` |
 
 Never print or commit the private key. The workflow does not print GitHub
 secrets in its logs. If the EC2 public IP changes, update `EC2_HOST` and
-regenerate and verify `EC2_KNOWN_HOSTS`.
+confirm the host key fingerprint for the new instance before updating the
+GitHub secret.
 
 ### Deploy and verify
 
@@ -316,10 +312,10 @@ curl -i http://localhost:8000/health
 ```
 
 If SSH fails, check `EC2_HOST`, `EC2_USER`, port 22 reachability, the public key
-in `authorized_keys`, and the verified `EC2_KNOWN_HOSTS` value. If Compose
-fails, check that `.env` exists, Docker Compose works for `ubuntu`, and port
-8000 is available. The workflow prints recent Compose logs when deploy or health
-verification fails.
+in `authorized_keys`, and that `EC2_HOST_KEY_FINGERPRINT` matches the ED25519
+host key shown on EC2. If Compose fails, check that `.env` exists, Docker
+Compose works for `ubuntu`, and port 8000 is available. The workflow prints
+recent Compose logs when deploy or health verification fails.
 
 To roll back application code, revert the deployment commit on `main`; the
 revert push redeploys that revision. This does not reverse database schema
