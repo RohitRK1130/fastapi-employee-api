@@ -1,17 +1,14 @@
-name: CI/CD
+name: Development image build
 
 on:
-  pull_request:
-    branches: [main]
   push:
-    branches: [main, development]
-  workflow_dispatch:
+    branches: [development]
 
 permissions:
   contents: read
 
 concurrency:
-  group: employee-api-${{ github.ref }}
+  group: employee-api-development-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -20,118 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Build Docker image
         run: docker build --pull --tag fastapi-employee-api:${GITHUB_SHA} .
-
-  deploy:
-    name: Deploy to EC2 through Systems Manager
-    needs: build
-    if: >-
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-      github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Check deployment configuration
-        shell: bash
-        env:
-          AWS_REGION: ${{ vars.AWS_REGION }}
-          AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
-          EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
-          APP_DIRECTORY: ${{ vars.APP_DIRECTORY }}
-        run: |
-          set -euo pipefail
-
-          for name in AWS_REGION AWS_DEPLOY_ROLE_ARN EC2_INSTANCE_ID APP_DIRECTORY; do
-            if [[ -z "${!name}" ]]; then
-              echo "Missing GitHub Actions repository variable: ${name}"
-              exit 1
-            fi
-          done
-
-          [[ "$APP_DIRECTORY" == /* ]] || {
-            echo "APP_DIRECTORY must be an absolute path on EC2."
-            exit 1
-          }
-          [[ "$EC2_INSTANCE_ID" =~ ^i-[[:xdigit:]]+$ ]] || {
-            echo "EC2_INSTANCE_ID does not look like an EC2 instance ID."
-            exit 1
-          }
-
-      - name: Configure temporary AWS credentials with GitHub OIDC
-        uses: aws-actions/configure-aws-credentials@v6
-        with:
-          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
-          role-session-name: employee-api-github-actions
-          aws-region: ${{ vars.AWS_REGION }}
-
-      - name: Deploy this commit through SSM Run Command
-        shell: bash
-        env:
-          AWS_REGION: ${{ vars.AWS_REGION }}
-          EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
-          APP_DIRECTORY: ${{ vars.APP_DIRECTORY }}
-          COMMIT_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-
-          app_directory_q="$(printf '%q' "$APP_DIRECTORY")"
-          commit_sha_q="$(printf '%q' "$COMMIT_SHA")"
-
-          remote_script="$(cat <<EOF
-          set -eu
-          cd ${app_directory_q}
-          test -f deploy/aws/.env
-          git -c safe.directory=${app_directory_q} fetch --depth=1 origin ${commit_sha_q}
-          git -c safe.directory=${app_directory_q} checkout --force ${commit_sha_q}
-          if ! docker compose --env-file deploy/aws/.env -f deploy/aws/compose.yml up --build --detach --wait --wait-timeout 180; then
-            docker compose --env-file deploy/aws/.env -f deploy/aws/compose.yml ps
-            docker compose --env-file deploy/aws/.env -f deploy/aws/compose.yml logs --tail=100
-            exit 1
-          fi
-          docker compose --env-file deploy/aws/.env -f deploy/aws/compose.yml ps
-          EOF
-          )"
-
-          parameters="$(jq -cn --arg command "$remote_script" '{commands: [$command]}')"
-          command_id="$(aws ssm send-command \
-            --region "$AWS_REGION" \
-            --instance-ids "$EC2_INSTANCE_ID" \
-            --document-name AWS-RunShellScript \
-            --comment "Deploy ${COMMIT_SHA}" \
-            --timeout-seconds 900 \
-            --parameters "$parameters" \
-            --query 'Command.CommandId' \
-            --output text)"
-
-          echo "Waiting for SSM command ${command_id}"
-          for attempt in $(seq 1 90); do
-            invocation="$(aws ssm get-command-invocation \
-              --region "$AWS_REGION" \
-              --command-id "$command_id" \
-              --instance-id "$EC2_INSTANCE_ID" \
-              --output json 2>/dev/null || true)"
-            status="$(jq -r '.Status // empty' <<< "$invocation")"
-
-            case "$status" in
-              Success)
-                jq '{status: .Status, stdout: .StandardOutputContent}' <<< "$invocation"
-                exit 0
-                ;;
-              Pending|InProgress|Delayed|"")
-                sleep 10
-                ;;
-              *)
-                jq '{status: .Status, stdout: .StandardOutputContent, stderr: .StandardErrorContent}' <<< "$invocation"
-                exit 1
-                ;;
-            esac
-          done
-
-          echo "Timed out waiting for the EC2 deployment command."
-          exit 1
