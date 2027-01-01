@@ -30,17 +30,39 @@ jobs:
     needs: build
     if: >-
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-      github.ref == 'refs/heads/main' &&
-      vars.AWS_REGION != '' &&
-      vars.AWS_DEPLOY_ROLE_ARN != '' &&
-      vars.EC2_INSTANCE_ID != '' &&
-      vars.APP_DIRECTORY != ''
+      github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
       id-token: write
     steps:
+      - name: Check deployment configuration
+        shell: bash
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+          APP_DIRECTORY: ${{ vars.APP_DIRECTORY }}
+        run: |
+          set -euo pipefail
+
+          for name in AWS_REGION AWS_DEPLOY_ROLE_ARN EC2_INSTANCE_ID APP_DIRECTORY; do
+            if [[ -z "${!name}" ]]; then
+              echo "Missing GitHub Actions repository variable: ${name}"
+              exit 1
+            fi
+          done
+
+          [[ "$APP_DIRECTORY" == /* ]] || {
+            echo "APP_DIRECTORY must be an absolute path on EC2."
+            exit 1
+          }
+          [[ "$EC2_INSTANCE_ID" =~ ^i-[[:xdigit:]]+$ ]] || {
+            echo "EC2_INSTANCE_ID does not look like an EC2 instance ID."
+            exit 1
+          }
+
       - name: Configure temporary AWS credentials with GitHub OIDC
         uses: aws-actions/configure-aws-credentials@v6
         with:
@@ -58,15 +80,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          [[ "$APP_DIRECTORY" == /* ]] || {
-            echo "APP_DIRECTORY must be an absolute path on EC2."
-            exit 1
-          }
-          [[ "$EC2_INSTANCE_ID" =~ ^i-[[:xdigit:]]+$ ]] || {
-            echo "EC2_INSTANCE_ID does not look like an EC2 instance ID."
-            exit 1
-          }
-
           app_directory_q="$(printf '%q' "$APP_DIRECTORY")"
           commit_sha_q="$(printf '%q' "$COMMIT_SHA")"
 
@@ -74,9 +87,13 @@ jobs:
           set -eu
           cd ${app_directory_q}
           test -f deploy/aws/.env
-          git fetch --depth=1 origin main
-          git checkout --force ${commit_sha_q}
-          docker compose --env-file deploy/aws/.env -f deploy/aws/compose.yml up --build -detach
+          git -c safe.directory=${app_directory_q} fetch --depth=1 origin ${commit_sha_q}
+          git -c safe.directory=${app_directory_q} checkout --force ${commit_sha_q}
+          if ! docker compose --env-file deploy/aws/.env -f deploy/aws/compose.yml up --build --detach --wait --wait-timeout 180; then
+            docker compose --env-file deploy/aws/.env -f deploy/aws/compose.yml ps
+            docker compose --env-file deploy/aws/.env -f deploy/aws/compose.yml logs --tail=100
+            exit 1
+          fi
           docker compose --env-file deploy/aws/.env -f deploy/aws/compose.yml ps
           EOF
           )"

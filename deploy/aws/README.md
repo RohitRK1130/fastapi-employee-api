@@ -29,12 +29,14 @@ internet. PostgreSQL is a separate Amazon RDS instance and must stay private.
 After the AWS resources are approved and created, the deployment commands will be:
 
 ```sh
-cd ~/fastapi-employee-api/deploy/aws
-cp env.example .env
-chmod 600 .env
+cd /opt/fastapi-employee-api/deploy/aws
+sudo cp env.example .env
+sudo chmod 600 .env
 # Edit .env with the RDS endpoint and a generated URL-safe database password.
-docker compose --env-file .env -f compose.yml up --build -d
+sudo docker compose --env-file .env -f compose.yml up --build -d
 ```
+
+For automatic deployments, follow [the GitHub Actions CI/CD setup](ci-cd.md).
 
 The EC2 role needs permission for the `awslogs` Docker logging driver to create
 log groups and streams and write events. Configure seven-day retention for both
